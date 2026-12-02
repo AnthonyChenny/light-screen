@@ -19,14 +19,16 @@ final class NativeSystem {
 
     func requestAccess() {
         let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
-        if !AXIsProcessTrustedWithOptions(prompt as CFDictionary),
-            let settings = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility")
+        if !trusted { _ = AXIsProcessTrustedWithOptions(prompt as CFDictionary) }
+        if let settings = URL(
+            string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility")
         {
             NSWorkspace.shared.open(settings)
         }
     }
 
     func start(_ handler: @escaping (SystemEvent) -> Void) {
+        startMouseMonitor(handler)
         notifications.start { [weak self] event, element in
             if case .geometry = event, let element {
                 if let id = self?.elements.first(where: { CFEqual($0.value, element) })?.key {
@@ -109,6 +111,7 @@ final class NativeSystem {
         let element: AXUIElement
         let frame: CGRect
         let eligible: Bool
+        let resizable: Bool
     }
 
     private func onScreenSurfaces() -> [Surface] {
@@ -162,10 +165,20 @@ final class NativeSystem {
                 let windows = result as? [AXUIElement]
             else { continue }
             let candidates = windows.compactMap { Self.candidate($0) }
+            let exact = candidates.compactMap { item -> (CGWindowID, Candidate)? in
+                guard let windowID = Self.windowID, item.eligible else { return nil }
+                var id: CGWindowID = 0
+                guard windowID(item.element, &id) == .success, id != 0 else { return nil }
+                return (id, item)
+            }
             for surface in owned {
                 let matches = candidates.filter { Self.aligned($0.frame, surface.frame) }
-                guard matches.count == 1, let item = matches.first, item.eligible,
-                    owned.filter({ Self.aligned($0.frame, item.frame) }).count == 1
+                let unique = matches.count == 1 && owned.filter({ Self.aligned($0.frame, matches[0].frame) }).count == 1
+                let cached = matches.first { elements[surface.id] == $0.element }
+                guard
+                    let item = exact.first(where: { $0.0 == surface.id })?.1 ?? cached
+                        ?? (unique ? matches.first : nil),
+                    item.eligible, !next.values.contains(item.element)
                 else { continue }
                 next[surface.id] = item.element
                 live[surface.id] = LiveWindow(
@@ -196,13 +209,14 @@ final class NativeSystem {
             || (values[6] as? NSNumber)?.boolValue == true
         var canMove = DarwinBoolean(false)
         var canSize = DarwinBoolean(false)
+        let resizable =
+            AXUIElementIsAttributeSettable(element, kAXSizeAttribute as CFString, &canSize) == .success
+            && canSize.boolValue
         let eligible =
             ordinary && !excluded
             && AXUIElementIsAttributeSettable(element, kAXPositionAttribute as CFString, &canMove) == .success
             && canMove.boolValue
-            && AXUIElementIsAttributeSettable(element, kAXSizeAttribute as CFString, &canSize) == .success
-            && canSize.boolValue
-        return Candidate(element: element, frame: frame, eligible: eligible)
+        return Candidate(element: element, frame: frame, eligible: eligible, resizable: resizable)
     }
 
     private static func attributes(_ element: AXUIElement, _ names: [String]) -> [AnyObject]? {
@@ -260,12 +274,118 @@ final class NativeSystem {
         if before.origin != point {
             _ = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, origin)
         }
-        if before.size != size { _ = AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, dimensions) }
+        if candidate.resizable, before.size != size {
+            _ = AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, dimensions)
+        }
         if let actual = Self.frame(of: element) {
             if abs(actual.minX - frame.minX) <= 1.5 && abs(actual.minY - frame.minY) <= 1.5 { return actual }
             _ = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, origin)
         }
         return Self.frame(of: element)
+    }
+
+    // This optional AX bridge gives an exact Quartz identity even for two identical Safari frames.
+    // When unavailable use the previous AX identity or the unambiguous public geometry match.
+    private typealias WindowIDLookup = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+    private static let windowID: WindowIDLookup? = dlsym(
+        UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow"
+    )
+    .map { unsafeBitCast($0, to: WindowIDLookup.self) }
+
+    func windowFrame(_ id: UInt32) -> CGRect? {
+        guard let element = currentElement(id) else { return nil }
+        return Self.frame(of: element)
+    }
+
+    func focus(_ id: UInt32) {
+        guard let element = currentElement(id) else { return }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success else { return }
+        NSRunningApplication(processIdentifier: pid)?.activate(options: [])
+        _ = AXUIElementSetAttributeValue(element, kAXMainAttribute as CFString, kCFBooleanTrue)
+        _ = AXUIElementPerformAction(element, kAXRaiseAction as CFString)
+    }
+
+    private var mouseToken: Any?
+    private var hoverToken: Any?
+    private var hoverTask: DispatchWorkItem?
+    private var pointerHandler: ((SystemEvent) -> Void)?
+    private var pointerCandidate = false
+    private var lastDragTime = Date.distantPast
+
+    private func windowAt(_ point: CGPoint) -> UInt32? {
+        guard trusted else { return nil }
+        var element: AXUIElement?
+        guard
+            AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &element)
+                == .success,
+            let element
+        else { return nil }
+        var value: CFTypeRef?
+        _ = AXUIElementCopyAttributeValue(element, kAXWindowAttribute as CFString, &value)
+        let window: AXUIElement
+        if let value, CFGetTypeID(value) == AXUIElementGetTypeID() {
+            window = (value as! AXUIElement)
+        } else {
+            window = element
+        }
+        return elements.first { CFEqual($0.value, window) }?.key
+    }
+
+    private func startMouseMonitor(_ handler: @escaping (SystemEvent) -> Void) {
+        pointerHandler = handler
+        guard mouseToken == nil else { return }
+        mouseToken = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) {
+            [weak self] e in
+            guard let self else { return }
+            let point = e.cgEvent?.location ?? .zero
+            switch e.type {
+            case .leftMouseDown:
+                self.hoverTask?.cancel()
+                self.pointerCandidate = false
+                if let id = self.windowAt(point) {
+                    self.pointerCandidate = true
+                    handler(.pointerDown(id, point))
+                }
+            case .leftMouseDragged where self.pointerCandidate:
+                if Date().timeIntervalSince(self.lastDragTime) > 0.055 {
+                    self.lastDragTime = Date()
+                    handler(.pointerDrag(point))
+                }
+            case .leftMouseUp where self.pointerCandidate:
+                self.pointerCandidate = false
+                handler(.pointerUp(point))
+            default: break
+            }
+        }
+    }
+
+    func setHoverEnabled(_ value: Bool) {
+        hoverTask?.cancel()
+        if let hoverToken {
+            NSEvent.removeMonitor(hoverToken)
+            self.hoverToken = nil
+        }
+        guard value else { return }
+        hoverToken = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+            guard let self else { return }
+            self.hoverTask?.cancel()
+            guard !self.pointerCandidate, let point = event.cgEvent?.location else { return }
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, NSEvent.pressedMouseButtons == 0,
+                    let id = self.windowAt(point)
+                else { return }
+                self.pointerHandler?(.hover(id))
+            }
+            self.hoverTask = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
+        }
+    }
+
+    deinit {
+        hoverTask?.cancel()
+        if let mouseToken { NSEvent.removeMonitor(mouseToken) }
+        if let hoverToken { NSEvent.removeMonitor(hoverToken) }
     }
 
     func raise(_ id: UInt32) {

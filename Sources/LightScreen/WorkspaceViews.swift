@@ -85,34 +85,6 @@ private struct LayoutMap: View {
     }
 }
 
-struct ScreenPreview: View {
-    let windows: [LiveWindow]
-    let screen: DisplayInfo
-    let frontApp: String?
-
-    var body: some View {
-        let frame = screen.visible
-        let cells: [PreviewCell] = windows.compactMap { item in
-            guard frame.width > 0, frame.height > 0 else { return nil }
-            let box = CGRect(
-                x: (item.frame.minX - frame.minX) / frame.width,
-                y: (item.frame.minY - frame.minY) / frame.height,
-                width: item.frame.width / frame.width, height: item.frame.height / frame.height)
-            return PreviewCell(id: String(item.id), app: item.app, name: item.name, rect: box)
-        }
-        let focused = cells.first(where: { $0.app == frontApp })
-        ZStack {
-            if cells.isEmpty {
-                RoundedRectangle(cornerRadius: 7).strokeBorder(.secondary.opacity(0.3), lineWidth: 1)
-                Text("此屏没有可平铺的窗口").font(.caption).foregroundStyle(.secondary)
-            } else {
-                LayoutMap(cells: Array(cells.reversed()), focusedID: focused?.id, small: false)
-            }
-        }.aspectRatio(max(0.3, min(4, frame.width / max(1, frame.height))), contentMode: .fit)
-            .frame(maxWidth: .infinity).frame(height: 122).padding(.horizontal, 5)
-    }
-}
-
 struct WorkspaceStrip: View {
     let workspace: Workspace
 
@@ -124,7 +96,9 @@ struct WorkspaceStrip: View {
                     return PreviewCell(id: String(index), app: slot.app, name: slot.name, rect: slot.placement.unit)
                 }
                 LayoutMap(cells: slots, focusedID: nil, small: true)
-                    .frame(width: 48, height: 29).padding(1)
+                    .frame(minWidth: 0, idealWidth: 48, maxWidth: 48)
+                    .frame(height: 29)
+                    .padding(1)
                     .background(Color.primary.opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
             }
         }.accessibilityLabel("工作区包含 \(workspace.displayIDs.count) 块显示器、\(workspace.slots.count) 个窗口位置")

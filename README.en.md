@@ -30,11 +30,17 @@ The installation guide explains first-launch alerts, the names of the macOS perm
 | Switch between desk and laptop | Save a default workspace for each connected display combination, then enable **跟随显示器切换**. Two different pairs of displays can have different defaults. |
 | Leave an app out of tiling | Use the inclusion switch for the frontmost app. Each workspace also lets you choose which apps to launch on restore. |
 
-Position memory starts enabled. Automatic tiling and switching start off. The first workspace saved for a display combination becomes its default. You can change the default in the workspace’s **…** menu.
+### Local 0.2 builds
+
+First-time users can practice on sample windows before applying a layout. Laptop, landscape external and portrait screens have separate defaults. Drop a title bar on another display to tile it there. Select the count in a preview cell to bring a stacked window forward. A newly opened window that cannot fit can float or temporarily occupy a single cell on that screen.
+
+Settings includes shortcuts, app exclusions, live permission status, a resumable welcome guide and a manual GitHub release check. Upgrades keep existing settings and workspaces.
+
+In 0.1.0, position memory starts enabled. Automatic tiling and switching start off. The first workspace saved for a display combination becomes its default. You can change the default in the workspace’s **…** menu.
 
 ## Which windows are managed?
 
-Light Screen works with ordinary, movable and resizable windows on the visible macOS desktop. Extra open windows remain open when you restore a workspace. Reopened documents belonging to the same app can trade positions. Full-screen, minimized and fixed-size windows are skipped. If macOS cannot distinguish two identical displays, you can identify them in Settings.
+Light Screen works with ordinary movable windows on the visible macOS desktop. Extra open windows remain open when you restore a workspace. Reopened documents belonging to the same app can trade positions. Full-screen, minimized and modal windows are skipped. Version 0.2.0 uses the size the app accepts when it cannot fit a cell. If macOS cannot distinguish two identical displays, you can identify them in Settings.
 
 Workspace names, application identifiers and window geometry are stored locally in `~/Library/Application Support/LightScreen/state.json`. Window matching uses app identity and geometry. Light Screen does not record document titles or upload layouts. macOS window-control permission is required.
 
@@ -46,4 +52,4 @@ Workspace names, application identifiers and window geometry are stored locally 
 ./scripts/build-dmg.sh
 ```
 
-The DMG and its SHA-256 file are written to `dist/0.1.0/`. The project is MIT licensed. Shoji inspired the menu bar interaction. [MIT license](LICENSE) · [Shoji](https://shojimac.com/) · [Release guide](docs/RELEASING.md) · [Report an issue](https://github.com/AnthonyChenny/light-screen/issues)
+The DMG and its SHA-256 file are written to `dist/0.2.1/` when building this version. The project is MIT licensed. Shoji inspired the menu bar interaction. [MIT license](LICENSE) · [Shoji](https://shojimac.com/) · [Release guide](docs/RELEASING.md) · [Report an issue](https://github.com/AnthonyChenny/light-screen/issues)

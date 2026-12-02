@@ -2,6 +2,35 @@ import AppKit
 import Carbon
 import SwiftUI
 
+enum AppCommand: String, CaseIterable, Identifiable {
+    case panel, arrange, cycle
+    var id: UUID {
+        let suffix: String
+        switch self {
+        case .panel: suffix = "01"
+        case .arrange: suffix = "02"
+        case .cycle: suffix = "03"
+        }
+        return UUID(uuidString: "0B918D5D-6B88-4328-A619-45036DC54B" + suffix)!
+    }
+    var suggested: Shortcut {
+        let code: UInt32
+        switch self {
+        case .panel: code = 35
+        case .arrange: code = 17
+        case .cycle: code = 48
+        }
+        return Shortcut(keyCode: code, modifiers: UInt32(controlKey | optionKey))
+    }
+    var label: String {
+        switch self {
+        case .panel: return "打开轻屏"
+        case .arrange: return "整理当前屏"
+        case .cycle: return "切换堆叠窗口"
+        }
+    }
+}
+
 /// Carbon delivers the registered combinations without an input-monitoring permission.
 final class WorkspaceHotKeys: ObservableObject {
     private struct Registration {
@@ -55,7 +84,7 @@ final class WorkspaceHotKeys: ObservableObject {
         if registrations[id]?.shortcut == shortcut { return nil }
         guard handler != nil else { return "系统快捷键服务不可用，请重新打开「\(appDisplayName)」。" }
         if registrations.contains(where: { $0.key != id && $0.value.shortcut == shortcut }) {
-            return "另一个工作区正在使用这组快捷键。"
+            return "轻屏的其他操作已使用这组快捷键。"
         }
         var handle: EventHotKeyRef?
         let identifier = EventHotKeyID(signature: signature, id: nextID)
@@ -69,11 +98,12 @@ final class WorkspaceHotKeys: ObservableObject {
         return nil
     }
 
-    func sync(_ workspaces: [Workspace]) {
-        let desired = Dictionary(
+    func sync(_ workspaces: [Workspace], commands: [String: Shortcut] = [:]) {
+        var desired = Dictionary(
             uniqueKeysWithValues: workspaces.compactMap { item in
                 item.shortcut.map { (item.id, $0) }
             })
+        for command in AppCommand.allCases { desired[command.id] = commands[command.rawValue] }
         guard desired != lastRequested else { return }
         lastRequested = desired
         for id in Array(registrations.keys) where desired[id] != registrations[id]?.shortcut { remove(id) }

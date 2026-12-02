@@ -12,15 +12,20 @@ private final class FakeWindowSystem: WindowAccess {
     var launched = [String]()
     var running = Set<String>()
     var refused = Set<UInt32>()
+    var minimum = [UInt32: CGSize]()
     var onEvent: ((SystemEvent) -> Void)?
     var prompts = 0
 
     func displays() -> [DisplayInfo] { screens }
     func windows() -> [LiveWindow] { open }
     func move(_ id: UInt32, to frame: CGRect) -> CGRect? {
-        guard !refused.contains(id), setFrame(id, frame) else { return nil }
-        moves.append((id, frame))
-        return frame
+        let size = minimum[id] ?? .zero
+        let accepted = CGRect(
+            origin: frame.origin,
+            size: CGSize(width: max(frame.width, size.width), height: max(frame.height, size.height)))
+        guard !refused.contains(id), setFrame(id, accepted) else { return nil }
+        moves.append((id, accepted))
+        return accepted
     }
     @discardableResult
     func setFrame(_ id: UInt32, _ frame: CGRect) -> Bool {
@@ -392,5 +397,146 @@ extension EngineTests {
         system.onEvent?(.wake)
         try await Task.sleep(nanoseconds: 850_000_000)
         #expect(system.frame(1) == original)
+    }
+}
+
+extension EngineTests {
+    @Test func sameAppOverflowCyclesThroughEveryWindowAndClosesCleanly() throws {
+        let desk = TestDesk()
+        let e = desk.engine
+        let s = desk.laptop
+        desk.start([s], windows: [desk.live(1, "Browser", s.visible)])
+        e.setAuto(true)
+        for id in 2...4 {
+            desk.system.open.append(desk.live(UInt32(id), "Browser", s.visible))
+            e.rescan()
+        }
+        let board = try #require(e.boards[s.id])
+        #expect(board.cells.count == 2)
+        #expect(board.cells[1].members == [4, 3, 2])
+        let stack = board.cells[1].frame
+        #expect(desk.system.frame(2) == stack && desk.system.frame(4) == stack)
+        for _ in 0..<3 { e.cycleStack(on: s) }
+        #expect(desk.system.raised.suffix(3) == [3, 2, 4])
+        desk.system.open.removeAll { $0.id == 4 }
+        e.rescan()
+        #expect(e.previewCells(on: s)[1].members == [3, 2])
+    }
+
+    @Test func dropOnFullScreenStacksWithoutHoverAndTouchesOnlySourceAndDestination() throws {
+        let d = TestDesk()
+        let e = d.engine
+        d.start(
+            [d.laptop, d.left, d.right],
+            windows: [
+                d.live(1, "Editor", d.laptop.visible), d.live(2, "Browser", d.laptop.visible),
+                d.live(3, "Notes", d.left.visible), d.live(4, "Mail", d.left.visible),
+                d.live(5, "Chat", d.right.visible),
+            ])
+        e.setRule(TileRule(kind: .columns, limit: 2), for: d.left.id)
+        e.setAuto(true)
+        let frame = try #require(d.system.frame(2))
+        let point = CGPoint(x: -1100, y: 100)
+        d.system.moves = []
+        e.receive(.pointerDown(2, CGPoint(x: frame.midX, y: frame.minY + 10)))
+        d.system.setFrame(2, CGRect(origin: point, size: frame.size))
+        e.receive(.pointerDrag(point))
+        #expect(e.dragPreview?.displayID == d.left.id)
+        #expect(d.system.moves.isEmpty)
+        e.receive(.pointerUp(point))
+        #expect(e.dragPreview == nil)
+        #expect(e.previewCells(on: d.left).first?.members == [2, 3])
+        #expect(d.system.frame(1) == d.laptop.visible)
+        #expect(!d.system.moves.contains { $0.id == 5 })
+        #expect(e.state.memories.values.first?.first?.placement.displayID == d.left.id)
+    }
+
+    @Test func newOversizedWindowFloatsOnceAndSingleCellIsTemporary() throws {
+        let d = TestDesk()
+        let e = d.engine
+        let s = d.laptop
+        d.start([s], windows: [d.live(1, "Notes", s.visible)])
+        e.setAuto(true)
+        d.system.minimum[2] = CGSize(width: 850, height: 200)
+        let original = CGRect(x: 80, y: 50, width: 870, height: 500)
+        d.system.open.append(d.live(2, "Wide", original))
+        e.rescan()
+        let notice = try #require(e.sizeNotices.first)
+        #expect(d.system.frame(2) == original)
+        #expect(d.system.frame(1) == s.visible)
+        e.rescan()
+        #expect(e.sizeNotices.count == 1)
+        e.resolveNotice(notice, single: true)
+        #expect(e.sizeNotices.isEmpty)
+        #expect(e.boards[s.id]?.cells.first?.members == [2, 1])
+        #expect(e.rule(for: s.id).limit == 2)
+        #expect(d.system.frame(2) == s.visible)
+    }
+
+    @Test func sizesBorrowFromNeighborThenStackAndExclusionsSkipRestore() throws {
+        let d = TestDesk()
+        let e = d.engine
+        let s = d.laptop
+        d.start([s], windows: [d.live(1, "Wide", s.visible), d.live(2, "Notes", s.visible)])
+        d.system.minimum[1] = CGSize(width: 640, height: 100)
+        e.setAuto(true)
+        let wide = try #require(d.system.frame(1))
+        let small = try #require(d.system.frame(2))
+        #expect(wide.width == 640 && wide.maxX <= small.minX)
+        d.system.minimum[2] = CGSize(width: 670, height: 100)
+        d.system.setFrame(2, CGRect(origin: small.origin, size: CGSize(width: 670, height: small.height)))
+        e.tileNow()
+        #expect(e.boards[s.id]?.cells.count == 1)
+        let work = try d.save("会议")
+        e.setIncluded("sample.Wide", false)
+        let free = CGRect(x: 120, y: 80, width: 690, height: 340)
+        d.system.setFrame(1, free)
+        e.restore(work)
+        #expect(d.system.frame(1) == free)
+    }
+
+    @Test func threeToTwoToOneSheltersOverflowAndRestoresSavedTriple() throws {
+        let d = TestDesk()
+        let e = d.engine
+        d.start([d.laptop], windows: [d.live(1, "Meeting", d.laptop.visible)])
+        let single = try d.save("单屏会议")
+        d.system.screens.append(d.left)
+        e.handleTopology()
+        d.system.open.append(d.live(2, "Code", d.left.visible))
+        let dual = try d.save("双屏")
+        d.system.screens.append(d.right)
+        e.handleTopology()
+        d.system.open.append(d.live(3, "Browser", d.right.visible))
+        let triple = try d.save("三屏")
+        e.setAuto(true)
+        e.setFollow(true)
+        let snapshots = e.workspaces
+        d.system.screens = [d.laptop, d.left]
+        d.system.setFrame(3, d.laptop.visible)
+        e.handleTopology()
+        #expect(e.activeID == dual)
+        #expect(Set(e.boards.values.flatMap(\.ids)) == [1, 2, 3])
+        d.system.screens = [d.laptop]
+        for id: UInt32 in [1, 2, 3] { d.system.setFrame(id, d.laptop.visible) }
+        e.handleTopology()
+        #expect(e.activeID == single)
+        #expect(Set(e.boards[d.laptop.id]?.ids ?? []) == [1, 2, 3])
+        d.system.screens = [d.laptop, d.left, d.right]
+        e.handleTopology()
+        #expect(e.activeID == triple && e.workspaces == snapshots)
+        #expect(d.system.frame(3) == d.right.visible)
+    }
+
+    @Test func permissionIsObservedWithoutManuallyRefreshing() async throws {
+        let d = TestDesk()
+        let e = d.engine
+        d.start([d.laptop], windows: [d.live(1, "App", d.laptop.visible)])
+        e.setAuto(true)
+        d.system.trusted = false
+        try await Task.sleep(nanoseconds: 2_350_000_000)
+        #expect(!e.trusted && e.autoTile)
+        d.system.trusted = true
+        try await Task.sleep(nanoseconds: 2_100_000_000)
+        #expect(e.trusted && e.autoTile)
     }
 }

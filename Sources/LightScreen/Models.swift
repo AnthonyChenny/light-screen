@@ -64,11 +64,15 @@ struct DeskState: Codable, Equatable {
     var displayRoles: [String: String] = [:]
     var memories: [String: [Slot]] = [:]
     var excluded: Set<String> = []
+    var hoverFocus: Bool?
+    var mutedSizeAlerts: Set<String>?
+    var commandKeys: [String: Shortcut]?
 }
 
 enum SystemEvent {
     case topology, wake, space, windows, activation
     case geometry(UInt32?)
+    case pointerDown(UInt32, CGPoint), pointerDrag(CGPoint), pointerUp(CGPoint), hover(UInt32)
 }
 
 protocol WindowAccess: AnyObject {
@@ -77,6 +81,9 @@ protocol WindowAccess: AnyObject {
     func windows() -> [LiveWindow]
     func inventoryChanged() -> Bool
     func move(_ id: UInt32, to frame: CGRect) -> CGRect?
+    func focus(_ id: UInt32)
+    func setHoverEnabled(_ value: Bool)
+    func windowFrame(_ id: UInt32) -> CGRect?
     func raise(_ id: UInt32)
     func requestAccess()
     func start(_ handler: @escaping (SystemEvent) -> Void)
@@ -86,6 +93,9 @@ protocol WindowAccess: AnyObject {
 
 extension WindowAccess {
     func inventoryChanged() -> Bool { true }
+    func focus(_ id: UInt32) { raise(id) }
+    func setHoverEnabled(_ value: Bool) {}
+    func windowFrame(_ id: UInt32) -> CGRect? { windows().first { $0.id == id }?.frame }
 }
 
 extension NativeSystem: WindowAccess {}

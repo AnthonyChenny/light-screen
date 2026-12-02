@@ -13,6 +13,84 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var updates: AnyCancellable?
     private var updateQueued = false
     private let navigation = PanelNavigation()
+    private var settingsWindow: NSWindow?
+    private var guideWindow: NSWindow?
+    private var guideSession: GuideSession?
+    private let overlays = DesktopOverlays()
+    private var newInstall = false
+
+    private func present<Content: View>(title: String, size: NSSize, view: Content) -> NSWindow {
+        let window = NSWindow(
+            contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled, .closable, .resizable],
+            backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = title
+        window.contentViewController = NSHostingController(rootView: view)
+        window.setContentSize(size)
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        return window
+    }
+
+    private func openSettings() {
+        popover.performClose(nil)
+        if let settingsWindow {
+            settingsWindow.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let view = SettingsView(
+            engine: engine, keys: hotKeys, openGuide: { [weak self] in self?.openGuide(restart: $0) },
+            openSpaces: { [weak self] in
+                self?.showPanel()
+                self?.navigation.page = .spaces
+            })
+        settingsWindow = present(title: "轻屏设置", size: NSSize(width: 780, height: 475), view: view)
+    }
+
+    private func openGuide(restart: Bool) {
+        popover.performClose(nil)
+        if let guideWindow, guideWindow.isVisible, let session = guideSession {
+            if restart { session.page = 0 }
+            guideWindow.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let session = GuideSession(restart: restart)
+        guideSession = session
+        let guide = WelcomeGuide(
+            engine: engine, keys: hotKeys, session: session,
+            close: { [weak self] in self?.guideWindow?.close() },
+            newInstall: newInstall && UserDefaults.standard.bool(forKey: "guideNewInstall"))
+        guideWindow = present(title: "轻屏 · 欢迎导览", size: NSSize(width: 760, height: 455), view: guide)
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) { engine.permissionChangedIfNeeded() }
+
+    private func trigger(_ id: UUID) {
+        let command = AppCommand.allCases.first { $0.id == id }
+        if guideWindow?.isKeyWindow == true, let session = guideSession {
+            session.tested = command?.label ?? engine.workspaces.first(where: { $0.id == id })?.name ?? ""
+            return
+        }
+        guard let command else {
+            engine.restore(id)
+            return
+        }
+        switch command {
+        case .panel: togglePanel()
+        case .arrange, .cycle:
+            engine.refresh()
+            let point = CGEvent(source: nil)?.location ?? .zero
+            guard let screen = engine.displays.first(where: { $0.frame.contains(point) }) ?? engine.displays.first
+            else {
+                return
+            }
+            engine.screenID = screen.id
+            if command == .arrange { engine.tileNow() } else { engine.cycleStack(on: screen) }
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -23,20 +101,27 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             button.target = self
             button.setAccessibilityLabel("\(appDisplayName)，窗口与工作区")
         }
+        navigation.openSettings = { [weak self] in self?.openSettings() }
         let root = PanelView(engine: engine, keys: hotKeys, navigation: navigation)
         let host = NSHostingController(rootView: root)
         host.sizingOptions = []
         popover.contentViewController = host
-        popover.contentSize = NSSize(width: 338, height: 570)
+        popover.contentSize = NSSize(width: PanelView.width, height: 570)
         popover.behavior = .transient
         popover.delegate = self
-        hotKeys.onTrigger = { [weak self] id in self?.engine.restore(id) }
+        hotKeys.onTrigger = { [weak self] id in self?.trigger(id) }
         updates = engine.objectWillChange.sink { [weak self] _ in self?.queuePresentationUpdate() }
+        let defaults = UserDefaults.standard
+        newInstall =
+            !defaults.bool(forKey: "hasShownWelcome") && !FileManager.default.fileExists(atPath: engine.store.file.path)
         engine.start()
         updatePresentation()
-        if !UserDefaults.standard.bool(forKey: "hasShownWelcome") {
-            UserDefaults.standard.set(true, forKey: "hasShownWelcome")
-            DispatchQueue.main.async { [weak self] in self?.showPanel() }
+        if newInstall {
+            defaults.set(true, forKey: "hasShownWelcome")
+            defaults.set(true, forKey: "guideNewInstall")
+            DispatchQueue.main.async { [weak self] in self?.openGuide(restart: false) }
+        } else {
+            newInstall = defaults.bool(forKey: "guideNewInstall") && !defaults.bool(forKey: "guideFinished")
         }
     }
 
@@ -55,7 +140,8 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func updatePresentation() {
-        hotKeys.sync(engine.workspaces)
+        hotKeys.sync(engine.workspaces, commands: engine.state.commandKeys ?? [:])
+        overlays.update(engine: engine)
         let symbol = engine.autoTile && engine.trusted ? "rectangle.split.2x1.fill" : "rectangle.split.2x1"
         item?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: appDisplayName)
         item?.button?.image?.isTemplate = true
@@ -82,7 +168,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             navigation.frontApp = front
         }
         let room = (button.window?.screen?.visibleFrame.height ?? 700) - 34
-        popover.contentSize = NSSize(width: 338, height: min(595, max(220, room)))
+        popover.contentSize = NSSize(width: PanelView.width, height: min(595, max(220, room)))
         if !popover.isShown { popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY) }
         NSApp.activate(ignoringOtherApps: true)
         popover.contentViewController?.view.window?.makeKey()
@@ -95,17 +181,18 @@ final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 }
 
 enum PanelPage: Hashable {
-    case main, spaces, settings, save
+    case main, spaces, save
     case edit(UUID)
 }
 
 final class PanelNavigation: ObservableObject {
     @Published var page: PanelPage = .main
     @Published var frontApp: String?
+    var openSettings: () -> Void = {}
 }
 
 extension LayoutKind {
-    fileprivate var label: String {
+    var label: String {
         switch self {
         case .grid: return "网格"
         case .columns: return "分栏"
@@ -116,6 +203,9 @@ extension LayoutKind {
 }
 
 struct PanelView: View {
+    static let width: CGFloat = 338
+    static let inset: CGFloat = 14
+
     @ObservedObject var engine: DeskEngine
     @ObservedObject var keys: WorkspaceHotKeys
     @ObservedObject var navigation: PanelNavigation
@@ -135,7 +225,6 @@ struct PanelView: View {
                 switch navigation.page {
                 case .main: mainPage
                 case .spaces: workspacePage
-                case .settings: settingsPage
                 case .save: savePage
                 case .edit(let id):
                     if let workspace = engine.workspaces.first(where: { $0.id == id }) {
@@ -158,10 +247,11 @@ struct PanelView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .accessibilityLabel("整理状态，\(engine.status)")
                 }
-            }.padding(14).frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .topLeading)
+            .padding(Self.inset)
         }
-        .scrollIndicators(.never)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(width: Self.width)
         .background(
             appearance == .dark ? Color(nsColor: .windowBackgroundColor) : Color(red: 0.965, green: 0.965, blue: 0.973)
         )
@@ -171,7 +261,7 @@ struct PanelView: View {
     private var permissionHelp: String {
         let version = ProcessInfo.processInfo.operatingSystemVersion
         if version.majorVersion == 27 && version.minorVersion < 3 {
-            return "在“隐私与安全性 → 设备控制和数据访问”中打开“\(appDisplayName)”的开关。"
+            return "在「隐私与安全性 → 设备控制和数据访问」开启\(appDisplayName)。"
         }
         return "点“前往授权”，在系统打开的权限页面中允许“\(appDisplayName)”控制应用窗口。"
     }
@@ -207,61 +297,29 @@ struct PanelView: View {
         }
         if let screen {
             let rule = engine.rule(for: screen.id)
-            let targetWindows = windows(on: screen)
-            ScreenPreview(windows: targetWindows, screen: screen, frontApp: front)
+            DisplaySwitcher(
+                displays: engine.displays, selected: screen,
+                select: { engine.screenID = $0 })
+            StackPreview(engine: engine, screen: screen)
             HStack {
-                Text("此屏幕上的窗口").fontWeight(.semibold)
+                Text("布局").fontWeight(.semibold)
                 Spacer()
-                Menu {
-                    ForEach(engine.displays, id: \.id) { display in
-                        Button {
-                            engine.screenID = display.id
-                        } label: {
-                            selectionLabel(display.name, selected: screen.id == display.id)
-                        }
-                    }
-                } label: {
-                    Text("\(screen.name) · \(rule.kind.label)").lineLimit(1)
-                }.menuStyle(.borderlessButton).fixedSize().font(.caption)
-                    .accessibilityLabel("选择显示器，当前\(screen.name)")
-            }.font(.caption).foregroundStyle(.secondary)
-            HStack(spacing: 2) {
-                ForEach([LayoutKind.grid, .columns, .rows, .side], id: \.self) { kind in
-                    Button {
-                        engine.setRule(TileRule(kind: kind, limit: rule.limit), for: screen.id)
-                    } label: {
-                        LayoutGlyph(kind: kind, count: kind == .grid ? 4 : 3)
-                            .frame(width: 31, height: 15).foregroundStyle(Color.secondary)
-                            .frame(maxWidth: .infinity).frame(height: 24)
-                            .background(
-                                rule.kind == kind ? Color(nsColor: .controlBackgroundColor) : .clear,
-                                in: RoundedRectangle(cornerRadius: 5))
-                    }.buttonStyle(.plain).help(kind.label).accessibilityLabel(kind.label)
-                        .accessibilityAddTraits(rule.kind == kind ? .isSelected : [])
-                }
-            }.padding(2).background(subtleFill, in: RoundedRectangle(cornerRadius: 7))
-            HStack(spacing: 5) {
-                ForEach(1...4, id: \.self) { n in
-                    let selected = rule.limit == n
-                    Button {
-                        engine.setRule(TileRule(kind: rule.kind, limit: n), for: screen.id)
-                    } label: {
-                        VStack(spacing: 4) {
-                            LayoutGlyph(kind: rule.kind, count: n).frame(width: 40, height: 18)
-                                .foregroundStyle(selected ? Color.accentColor : .secondary.opacity(0.45))
-                            Text("\(n)").font(.caption)
-                        }
-                        .frame(maxWidth: .infinity).padding(.vertical, 6)
-                        .background(
-                            selected ? Color.accentColor.opacity(0.13) : subtleFill,
-                            in: RoundedRectangle(cornerRadius: 8)
-                        )
-                        .overlay {
-                            if selected { RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor, lineWidth: 1.4) }
-                        }
-                    }.buttonStyle(.plain).accessibilityLabel("最多平铺 \(n) 个窗口")
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                }
+                Picker(
+                    "布局",
+                    selection: Binding(
+                        get: { rule.kind },
+                        set: { engine.setRule(TileRule(kind: $0, limit: rule.limit), for: screen.id) })
+                ) {
+                    ForEach(LayoutKind.allCases, id: \.self) { Text($0.label).tag($0) }
+                }.fixedSize().labelsHidden()
+                Picker(
+                    "格数",
+                    selection: Binding(
+                        get: { rule.limit },
+                        set: { engine.setRule(TileRule(kind: rule.kind, limit: $0), for: screen.id) })
+                ) {
+                    ForEach(1...4, id: \.self) { Text("\($0) 格").tag($0) }
+                }.fixedSize().labelsHidden()
             }
         }
         HStack(spacing: 5) {
@@ -293,7 +351,7 @@ struct PanelView: View {
             }
         }
         Divider()
-        disclosure("设置", "slider.horizontal.3") { navigation.page = .settings }
+        disclosure("设置", "slider.horizontal.3") { navigation.openSettings() }
         Divider()
         Button {
             NSApp.terminate(nil)
@@ -305,17 +363,6 @@ struct PanelView: View {
 
     private var subtleFill: Color { Color.primary.opacity(0.065) }
 
-    private func windows(on display: DisplayInfo) -> [LiveWindow] {
-        engine.windows.filter { window in
-            guard !engine.excluded.contains(window.app) else { return false }
-            let biggest = engine.displays.max { a, b in
-                area(a.frame.intersection(window.frame)) < area(b.frame.intersection(window.frame))
-            }
-            return biggest?.id == display.id && window.frame.intersects(display.frame)
-        }
-    }
-
-    private func area(_ rect: CGRect) -> CGFloat { rect.isNull ? 0 : rect.width * rect.height }
     private func appName(_ app: String) -> String {
         engine.windows.first(where: { $0.app == app })?.name ?? NSRunningApplication.runningApplications(
             withBundleIdentifier: app
@@ -465,59 +512,67 @@ struct PanelView: View {
         }
     }
 
-    @ViewBuilder private var settingsPage: some View {
-        backHeader("设置", to: .main)
-        Toggle("自动平铺", isOn: Binding(get: { engine.autoTile }, set: { engine.setAuto($0) }))
-            .toggleStyle(.switch).disabled(!engine.trusted)
-        Toggle("记住手动调整的位置", isOn: Binding(get: { engine.remember }, set: { engine.setRemember($0) }))
-            .toggleStyle(.switch)
-        Text("重开窗口时使用最近手调的位置。更新命名工作区时才覆盖它保存的布局。")
-            .font(.caption).foregroundStyle(.secondary)
-        Divider()
-        HStack {
-            Label("窗口控制权限", systemImage: "hand.raised")
-            Spacer()
-            if engine.trusted {
-                Text("已授权").foregroundStyle(.secondary)
-            } else {
-                Button("前往授权") { engine.requestAccess() }
-            }
-        }
-        if !engine.unresolvedDisplays.isEmpty {
-            Divider()
-            Text("确认显示器身份").fontWeight(.semibold)
-            Text("这些屏幕的硬件信息不足以区分。请选择当前连接对应的显示器。")
-                .font(.caption).foregroundStyle(.secondary)
-            ForEach(engine.unresolvedDisplays, id: \.id) { candidate in
-                HStack {
-                    Text(candidate.name).lineLimit(2)
-                    Spacer()
-                    Menu("指认") {
-                        ForEach(engine.displayRoles.keys.sorted(), id: \.self) { id in
-                            Button(engine.displayRoles[id] ?? "已保存的显示器") { engine.identify(candidate.id, as: id) }
-                        }
-                        Button("登记为这块屏幕") { engine.identify(candidate.id, as: nil) }
-                    }.fixedSize()
+    @ViewBuilder private func selectionLabel(_ text: String, selected: Bool) -> some View {
+        if selected { Label(text, systemImage: "checkmark") } else { Text(text) }
+    }
+}
+
+struct DisplaySwitcher: View {
+    let displays: [DisplayInfo]
+    let selected: DisplayInfo
+    let select: (String) -> Void
+
+    var body: some View {
+        if displays.count <= 3 {
+            HStack(spacing: 4) {
+                ForEach(displays) { display in
+                    let isSelected = display.id == selected.id
+                    Button { select(display.id) } label: {
+                        Text(tabName(display))
+                            .font(.caption.weight(isSelected ? .semibold : .regular))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .padding(.horizontal, 4)
+                            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 26)
+                            .background(
+                                isSelected ? Color.accentColor.opacity(0.15) : .clear,
+                                in: RoundedRectangle(cornerRadius: 5))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                    .accessibilityLabel(display.name)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    .help(display.name)
                 }
             }
-        }
-        Divider()
-        disclosure("管理工作区和快捷键", "rectangle.stack") { navigation.page = .spaces }
-        if !engine.excluded.isEmpty {
-            Divider()
-            Text("已排除的应用").fontWeight(.semibold)
-            ForEach(engine.excluded.sorted(), id: \.self) { app in
-                HStack {
-                    ApplicationIcon(app: app, size: 18)
-                    Text(appName(app)).lineLimit(1)
-                    Spacer()
-                    Button("重新纳入") { engine.setIncluded(app, true) }
+            .padding(3)
+            .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 8))
+        } else {
+            Menu {
+                ForEach(displays) { display in
+                    Button { select(display.id) } label: {
+                        if selected.id == display.id { Label(display.name, systemImage: "checkmark") }
+                        else { Text(display.name) }
+                    }
                 }
+            } label: {
+                Text(selected.name)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             }
+            .accessibilityLabel("选择显示器")
+            .accessibilityValue(selected.name)
+            .help(selected.name)
         }
     }
 
-    @ViewBuilder private func selectionLabel(_ text: String, selected: Bool) -> some View {
-        if selected { Label(text, systemImage: "checkmark") } else { Text(text) }
+    private func tabName(_ display: DisplayInfo) -> String {
+        // Same-model displays already have position labels such as “外接左屏”.
+        guard display.name.hasPrefix("外接"), let separator = display.name.range(of: " · ") else {
+            return display.name
+        }
+        return String(display.name[..<separator.lowerBound])
     }
 }

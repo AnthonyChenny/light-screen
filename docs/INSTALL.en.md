@@ -22,6 +22,8 @@ Enable the app in the list. If it is missing, click **+**, press **⇧⌘G** in 
 
 Rebuilding an ad-hoc signed app can change the identity that macOS authorized. If the switch is on and Light Screen is still waiting, select the old Light Screen entry (an early build was called 归位), click **−** and add the installed copy using the path above.
 
+In local 0.2.0 builds, go to **设置 → 辅助功能权限 → 打开系统设置** to manage access. The status refreshes automatically after macOS applies your change. **欢迎导览** opens the guide again and **关于轻屏** checks for published releases.
+
 ## Save your first workspace
 
 1. Arrange your windows at your desk. Go to **工作区 → 将当前布局存为工作区…** to save a workspace, for example “Two displays.”
